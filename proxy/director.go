@@ -18,7 +18,7 @@ import (
 // to forward any Metadata between the inbound request and outbound requests, you should do it manually. However, you
 // *must* propagate the cancel function (`context.WithCancel`) of the inbound context to the one returned.
 //
-// It is worth noting that the StreamDirector will be fired *after* all server-side stream interceptors
+// It is worth noting that the StreamDirector will be fired *after* the applicable server-side interceptors
 // are invoked. So decisions around authorization, monitoring etc. are better to be handled there.
 //
 // See the rather rich example.

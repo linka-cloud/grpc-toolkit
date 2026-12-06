@@ -64,6 +64,11 @@ server := grpc.NewServer(
 pb_test.RegisterTestServiceServer(server, &testImpl{})
 ```
 
+For explicit proxy registrations, choose the helper that matches your transport and interceptors.
+
+- `RegisterServiceDescs` dispatches all calls through stream interceptors, including unary RPCs.
+- `RegisterTypedServiceDescs` preserves unary and streaming dispatch and uses linked protobuf message types for both network and in-process channels. Keep the linked descriptors up to date with the backend and configure unary authorization on the unary interceptor chain before migrating.
+
 ## Testing
 To make debugging a bit simpler, there are some helpers.
 

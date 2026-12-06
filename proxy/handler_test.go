@@ -8,22 +8,25 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/fullstorydev/grpchan/inprocgrpc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"go.linka.cloud/grpc-toolkit/proxy"
 	pb "go.linka.cloud/grpc-toolkit/proxy/testservice"
+	"go.linka.cloud/grpc-toolkit/service"
 )
 
 const (
@@ -32,7 +35,8 @@ const (
 	serverHeaderMdKey  = "test-client-header"
 	serverTrailerMdKey = "test-client-trailer"
 
-	rejectingMdKey = "test-reject-rpc-if-in-context"
+	rejectingMdKey            = "test-reject-rpc-if-in-context"
+	rejectViaInterceptorMdKey = "test-reject-rpc-via-interceptor"
 
 	countListResponses = 20
 )
@@ -62,6 +66,8 @@ func (s *assertingService) Ping(ctx context.Context, ping *pb.PingRequest) (*pb.
 }
 
 func (s *assertingService) PingError(ctx context.Context, ping *pb.PingRequest) (*emptypb.Empty, error) {
+	grpc.SendHeader(ctx, metadata.Pairs(serverHeaderMdKey, "I like turtles."))
+	grpc.SetTrailer(ctx, metadata.Pairs(serverTrailerMdKey, "I like ending turtles."))
 	return nil, status.Errorf(codes.FailedPrecondition, "Userspace error.")
 }
 
@@ -100,10 +106,12 @@ func (s *assertingService) PingStream(stream pb.TestService_PingStreamServer) er
 type ProxyHappySuite struct {
 	suite.Suite
 
+	inprocBackend    bool
+	inprocFrontend   bool
 	serverListener   net.Listener
-	server           *grpc.Server
+	server           service.Service
 	proxyListener    net.Listener
-	proxy            *grpc.Server
+	proxy            service.Service
 	serverClientConn *grpc.ClientConn
 
 	client     *grpc.ClientConn
@@ -132,15 +140,18 @@ func (s *ProxyHappySuite) TestPingCarriesServerHeadersAndTrailers() {
 	want := &pb.PingResponse{Value: "foo", Counter: 42}
 	require.NoError(s.T(), err, "Ping should succeed without errors")
 	require.True(s.T(), proto.Equal(want, out))
-	assert.Contains(s.T(), headerMd, serverHeaderMdKey, "server response headers must contain server data")
-	assert.Len(s.T(), trailerMd, 1, "server response trailers must contain server data")
+	assert.Equal(s.T(), []string{"I like turtles."}, headerMd.Get(serverHeaderMdKey))
+	assert.Equal(s.T(), []string{"I like ending turtles."}, trailerMd.Get(serverTrailerMdKey))
 }
 
 func (s *ProxyHappySuite) TestPingErrorPropagatesAppError() {
-	_, err := s.testClient.PingError(context.Background(), &pb.PingRequest{Value: "foo"})
+	var header, trailer metadata.MD
+	_, err := s.testClient.PingError(context.Background(), &pb.PingRequest{Value: "foo"}, grpc.Header(&header), grpc.Trailer(&trailer))
 	require.Error(s.T(), err, "PingError should never succeed")
 	assert.Equal(s.T(), codes.FailedPrecondition, status.Code(err))
 	assert.Equal(s.T(), "Userspace error.", status.Convert(err).Message())
+	assert.Equal(s.T(), []string{"I like turtles."}, header.Get(serverHeaderMdKey))
+	assert.Equal(s.T(), []string{"I like ending turtles."}, trailer.Get(serverTrailerMdKey))
 }
 
 func (s *ProxyHappySuite) TestDirectorErrorIsPropagated() {
@@ -148,6 +159,14 @@ func (s *ProxyHappySuite) TestDirectorErrorIsPropagated() {
 	ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(rejectingMdKey, "true"))
 	_, err := s.testClient.Ping(ctx, &pb.PingRequest{Value: "foo"})
 	require.Error(s.T(), err, "Director should reject this RPC")
+	assert.Equal(s.T(), codes.PermissionDenied, status.Code(err))
+	assert.Equal(s.T(), "testing rejection", status.Convert(err).Message())
+}
+
+func (s *ProxyHappySuite) TestDirectorReceivesUnaryInterceptorContext() {
+	ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(rejectViaInterceptorMdKey, "true"))
+	_, err := s.testClient.Ping(ctx, &pb.PingRequest{Value: "foo"})
+	require.Error(s.T(), err)
 	assert.Equal(s.T(), codes.PermissionDenied, status.Code(err))
 	assert.Equal(s.T(), "testing rejection", status.Convert(err).Message())
 }
@@ -160,15 +179,14 @@ func (s *ProxyHappySuite) TestPingStream_FullDuplexWorks() {
 		ping := &pb.PingRequest{Value: fmt.Sprintf("foo:%d", i)}
 		require.NoError(s.T(), stream.Send(ping), "sending to PingStream must not fail")
 		resp, err := stream.Recv()
-		if err == io.EOF {
-			break
-		}
+		require.NoError(s.T(), err, "receiving from PingStream must not fail")
 		if i == 0 {
 			// Check that the header arrives before all entries.
 			headerMd, err := stream.Header()
 			require.NoError(s.T(), err, "PingStream headers should not error.")
 			assert.Contains(s.T(), headerMd, serverHeaderMdKey, "PingStream response headers user contain metadata")
 		}
+		assert.Equal(s.T(), ping.Value, resp.Value)
 		assert.EqualValues(s.T(), i, resp.Counter, "ping roundtrip must succeed with the correct id")
 	}
 	require.NoError(s.T(), stream.CloseSend(), "no error on close send")
@@ -185,55 +203,109 @@ func (s *ProxyHappySuite) TestPingStream_StressTest() {
 	}
 }
 
+func (s *ProxyHappySuite) TestPingList() {
+	stream, err := s.testClient.PingList(s.T().Context(), &pb.PingRequest{Value: "list"})
+	require.NoError(s.T(), err)
+	for i := range countListResponses {
+		resp, err := stream.Recv()
+		require.NoError(s.T(), err)
+		assert.Equal(s.T(), "list", resp.Value)
+		assert.EqualValues(s.T(), i, resp.Counter)
+	}
+	_, err = stream.Recv()
+	require.ErrorIs(s.T(), err, io.EOF)
+	header, err := stream.Header()
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), []string{"I like turtles."}, header.Get(serverHeaderMdKey))
+	assert.Equal(s.T(), []string{"I like ending turtles."}, stream.Trailer().Get(serverTrailerMdKey))
+}
+
 func (s *ProxyHappySuite) SetupSuite() {
+	var backend grpc.ClientConnInterface
+	director := func(ctx context.Context, fullName string) (context.Context, grpc.ClientConnInterface, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		if len(md.Get(rejectingMdKey)) > 0 {
+			return ctx, nil, status.Errorf(codes.PermissionDenied, "testing rejection")
+		}
+		return proxy.DefaultDirector(backend)(ctx, fullName)
+	}
+	interceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		if len(md.Get(rejectViaInterceptorMdKey)) > 0 {
+			md.Set(rejectingMdKey, "true")
+			ctx = metadata.NewIncomingContext(ctx, md)
+		}
+		return next(ctx, req)
+	}
+	impl := &assertingService{t: s.T()}
+	if s.inprocBackend {
+		channel := &inprocgrpc.Channel{}
+		pb.RegisterTestServiceServer(channel, impl)
+		backend = channel
+	} else {
+		backend = s.startNetworkBackend(impl)
+	}
+
+	if s.inprocFrontend {
+		frontend := (&inprocgrpc.Channel{}).WithServerUnaryInterceptor(interceptor)
+		proxy.RegisterServiceDescs(frontend, director, pb.TestService_ServiceDesc)
+		s.testClient = pb.NewTestServiceClient(frontend)
+		return
+	}
+
 	var err error
 
-	s.proxyListener, err = net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(s.T(), err, "must be able to allocate a port for proxyListener")
-	s.serverListener, err = net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(s.T(), err, "must be able to allocate a port for serverListener")
-
-	s.server = grpc.NewServer()
-	pb.RegisterTestServiceServer(s.server, &assertingService{t: s.T()})
-
-	// Setup of the proxy's Director.
-	//lint:ignore SA1019 regression test
-	s.serverClientConn, err = grpc.Dial(s.serverListener.Addr().String(), grpc.WithInsecure(), grpc.WithCodec(proxy.Codec()))
-	require.NoError(s.T(), err, "must not error on deferred client Dial")
-	director := func(ctx context.Context, fullName string) (context.Context, grpc.ClientConnInterface, error) {
-		md, ok := metadata.FromIncomingContext(ctx)
-		if ok {
-			if _, exists := md[rejectingMdKey]; exists {
-				return ctx, nil, status.Errorf(codes.PermissionDenied, "testing rejection")
-			}
-		}
-		// Explicitly copy the metadata, otherwise the tests will fail.
-		outCtx := metadata.NewOutgoingContext(ctx, md.Copy())
-		return outCtx, s.serverClientConn, nil
-	}
-	s.proxy = grpc.NewServer(
-		//lint:ignore SA1019 regression test
-		grpc.CustomCodec(proxy.Codec()),
-		grpc.UnknownServiceHandler(proxy.TransparentHandler(director)),
+	proxyListener := bufconn.Listen(1 << 20)
+	s.proxyListener = proxyListener
+	s.proxy, err = service.New(
+		service.WithUnaryServerInterceptor(interceptor),
+		service.WithGRPCServerOpts(
+			//lint:ignore SA1019 regression test
+			grpc.CustomCodec(proxy.Codec()),
+			grpc.UnknownServiceHandler(proxy.TransparentHandler(director)),
+		),
 	)
+	require.NoError(s.T(), err, "must not error on proxy creation")
 
 	proxy.RegisterServiceDescs(s.proxy, director, pb.TestService_ServiceDesc)
 
-	// Start the serving loops.
-	s.T().Logf("starting grpc.Server at: %v", s.serverListener.Addr().String())
-	go func() {
-		s.server.Serve(s.serverListener)
-	}()
 	s.T().Logf("starting grpc.Proxy at: %v", s.proxyListener.Addr().String())
 	go func() {
 		s.proxy.Serve(s.proxyListener)
 	}()
 
-	dCtx, ccl := context.WithTimeout(context.Background(), time.Second)
-	defer ccl()
-	clientConn, err := grpc.DialContext(dCtx, strings.Replace(s.proxyListener.Addr().String(), "127.0.0.1", "localhost", 1), grpc.WithInsecure())
+	s.client, err = grpc.NewClient("passthrough:///proxy",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return proxyListener.DialContext(ctx)
+		}),
+	)
 	require.NoError(s.T(), err, "must not error on deferred client Dial")
-	s.testClient = pb.NewTestServiceClient(clientConn)
+	s.testClient = pb.NewTestServiceClient(s.client)
+}
+
+func (s *ProxyHappySuite) startNetworkBackend(impl pb.TestServiceServer) *grpc.ClientConn {
+	serverListener := bufconn.Listen(1 << 20)
+	s.serverListener = serverListener
+
+	var err error
+	s.server, err = service.New()
+	require.NoError(s.T(), err, "must not error on server creation")
+	pb.RegisterTestServiceServer(s.server, impl)
+
+	s.serverClientConn, err = grpc.NewClient("passthrough:///backend",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return serverListener.DialContext(ctx)
+		}),
+		//lint:ignore SA1019 regression test
+		grpc.WithCodec(proxy.Codec()),
+	)
+	require.NoError(s.T(), err, "must not error on deferred client Dial")
+
+	s.T().Logf("starting grpc.Server at: %v", serverListener.Addr().String())
+	go s.server.Serve(serverListener)
+	return s.serverClientConn
 }
 
 func (s *ProxyHappySuite) TearDownSuite() {
@@ -249,12 +321,73 @@ func (s *ProxyHappySuite) TearDownSuite() {
 		s.proxy.Stop()
 		s.proxyListener.Close()
 	}
-	if s.serverListener != nil {
+	if s.server != nil {
 		s.server.Stop()
+	}
+	if s.serverListener != nil {
 		s.serverListener.Close()
 	}
 }
 
 func TestProxyHappySuite(t *testing.T) {
 	suite.Run(t, &ProxyHappySuite{})
+}
+
+func TestInProcessProxyHappySuite(t *testing.T) {
+	t.Run("grpc_frontend", func(t *testing.T) {
+		suite.Run(t, &ProxyHappySuite{inprocBackend: true})
+	})
+	t.Run("inproc_frontend", func(t *testing.T) {
+		suite.Run(t, &ProxyHappySuite{inprocBackend: true, inprocFrontend: true})
+	})
+}
+
+func TestRegisterServiceDescsPreservesAuthorization(t *testing.T) {
+	server := grpc.NewServer(grpc.StreamInterceptor(func(_ any, _ grpc.ServerStream, info *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
+		assert.Equal(t, pb.TestService_PingList_FullMethodName, info.FullMethod)
+		assert.False(t, info.IsClientStream)
+		assert.True(t, info.IsServerStream)
+		return status.Error(codes.PermissionDenied, "rejected by stream interceptor")
+	}), grpc.UnaryInterceptor(func(_ context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (resp any, err error) {
+		assert.Equal(t, pb.TestService_Ping_FullMethodName, info.FullMethod)
+		return nil, status.Error(codes.PermissionDenied, "rejected by unary interceptor")
+	}))
+	director := func(context.Context, string) (context.Context, grpc.ClientConnInterface, error) {
+		return nil, nil, status.Error(codes.Internal, "director called before authorization")
+	}
+	proxy.RegisterServiceDescs(server, director, pb.TestService_ServiceDesc)
+
+	client := pb.NewTestServiceClient(dialProxyTestServer(t, server))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, err := client.PingList(ctx, &pb.PingRequest{Value: "blocked"})
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	require.Error(t, err)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	assert.Equal(t, "rejected by stream interceptor", status.Convert(err).Message())
+
+	_, err = client.Ping(ctx, &pb.PingRequest{Value: "blocked"})
+	require.Error(t, err)
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	assert.Equal(t, "rejected by unary interceptor", status.Convert(err).Message())
+}
+
+func dialProxyTestServer(t *testing.T, server *grpc.Server) *grpc.ClientConn {
+	t.Helper()
+	listener := bufconn.Listen(1 << 20)
+	t.Cleanup(func() {
+		server.Stop()
+		listener.Close()
+	})
+	go server.Serve(listener)
+	conn, err := grpc.NewClient("passthrough:///proxy-test",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	return conn
 }
