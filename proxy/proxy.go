@@ -12,6 +12,17 @@ import (
 	"go.linka.cloud/grpc-toolkit/service"
 )
 
+// InProcessBackend selects typed forwarding when passed to New or WithDefault.
+// Wrap the connection after adding any client interceptors. For custom routing,
+// use TransparentInProcessHandler with a director.
+func InProcessBackend(cc grpc.ClientConnInterface) grpc.ClientConnInterface {
+	return inProcessBackend{cc}
+}
+
+type inProcessBackend struct {
+	grpc.ClientConnInterface
+}
+
 // New sets up a simple proxy that forwards all requests to dst.
 func New(dst grpc.ClientConnInterface, opts ...service.Option) (service.Service, error) {
 	opts = append(opts, WithDefault(dst))
@@ -21,7 +32,12 @@ func New(dst grpc.ClientConnInterface, opts ...service.Option) (service.Service,
 
 // WithDefault returns a grpc.UnknownServiceHandler with a DefaultDirector.
 func WithDefault(cc grpc.ClientConnInterface) service.Option {
-	return service.WithGRPCServerOpts(grpc.UnknownServiceHandler(TransparentHandler(DefaultDirector(cc))))
+	handler := TransparentHandler
+	if backend, ok := cc.(inProcessBackend); ok {
+		handler = TransparentInProcessHandler
+		cc = backend.ClientConnInterface
+	}
+	return service.WithGRPCServerOpts(grpc.UnknownServiceHandler(handler(DefaultDirector(cc))))
 }
 
 // DefaultDirector returns a very simple forwarding StreamDirector that forwards all

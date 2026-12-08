@@ -64,6 +64,30 @@ server := grpc.NewServer(
 pb_test.RegisterTestServiceServer(server, &testImpl{})
 ```
 
+### In-process backends
+
+Register the generated service on an `inprocgrpc.Channel`. Then pass the
+marked channel to the proxy.
+
+```go
+backend := &inprocgrpc.Channel{}
+pb_test.RegisterTestServiceServer(backend, &testImpl{})
+svc, err := proxy.New(proxy.InProcessBackend(backend))
+```
+
+Apply the adapter after wrapping the channel with any client interceptors. For
+custom routing, construct `proxy.TransparentInProcessHandler(director)` with a
+director that returns in-process channels. To serve both backend kinds, route
+between that handler and `proxy.TransparentHandler(networkDirector)` in your
+unknown service handler.
+
+The in-process handler resolves each method's protobuf descriptor and message
+types on first use and caches successful resolutions. The frontend runs stream
+interceptors for every catch-all RPC. The backend runs its unary or stream
+interceptors according to the method's declared shape.
+
+### Explicit service registration
+
 For explicit proxy registrations, choose the helper that matches your transport and interceptors.
 
 - `RegisterServiceDescs` dispatches all calls through stream interceptors, including unary RPCs.
