@@ -6,6 +6,7 @@ package proxy
 import (
 	"context"
 
+	"github.com/fullstorydev/grpchan"
 	"github.com/fullstorydev/grpchan/inprocgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -27,11 +28,18 @@ type inProcessBackend struct {
 }
 
 func isInProcessBackend(conn grpc.ClientConnInterface) bool {
-	switch conn.(type) {
-	case inProcessBackend, *inprocgrpc.Channel:
-		return true
-	default:
-		return false
+	cc := conn
+	for {
+		if u, ok := any(cc).(grpchan.WrappedClientConn); ok {
+			cc = u.Unwrap()
+			continue
+		}
+		switch cc.(type) {
+		case inProcessBackend, *inprocgrpc.Channel:
+			return true
+		default:
+			return false
+		}
 	}
 }
 
