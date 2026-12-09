@@ -14,6 +14,9 @@ import (
 	"github.com/rs/cors"
 	"github.com/traefik/grpc-web/go/grpcweb"
 	"google.golang.org/grpc"
+	reflect "google.golang.org/grpc/reflection"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"go.linka.cloud/grpc-toolkit/certs"
 	"go.linka.cloud/grpc-toolkit/interceptors"
@@ -33,6 +36,8 @@ type Options interface {
 	Address() string
 
 	Reflection() bool
+	DescriptorResolver() protodesc.Resolver
+	ExtensionResolver() reflect.ExtensionResolver
 	Health() bool
 
 	CACert() string
@@ -78,9 +83,11 @@ type Options interface {
 
 func NewOptions() *options {
 	return &options{
-		ctx:     context.Background(),
-		address: ":0",
-		health:  true,
+		ctx:                context.Background(),
+		address:            ":0",
+		health:             true,
+		descriptorResolver: protoregistry.GlobalFiles,
+		extensionResolver:  protoregistry.GlobalTypes,
 	}
 }
 
@@ -144,6 +151,18 @@ func WithListener(lis net.Listener) Option {
 func WithReflection(r bool) Option {
 	return func(o *options) {
 		o.reflection = r
+	}
+}
+
+func WithDescriptorResolver(r protodesc.Resolver) Option {
+	return func(o *options) {
+		o.descriptorResolver = r
+	}
+}
+
+func WithExtensionResolver(r reflect.ExtensionResolver) Option {
+	return func(o *options) {
+		o.extensionResolver = r
 	}
 }
 
@@ -378,8 +397,10 @@ type options struct {
 	address string
 	lis     net.Listener
 
-	reflection bool
-	health     bool
+	reflection         bool
+	descriptorResolver protodesc.Resolver
+	extensionResolver  reflect.ExtensionResolver
+	health             bool
 
 	secure       bool
 	caCert       string
@@ -448,6 +469,14 @@ func (o *options) Registry() registry.Registry {
 
 func (o *options) Reflection() bool {
 	return o.reflection
+}
+
+func (o *options) DescriptorResolver() protodesc.Resolver {
+	return o.descriptorResolver
+}
+
+func (o *options) ExtensionResolver() reflect.ExtensionResolver {
+	return o.extensionResolver
 }
 
 func (o *options) Health() bool {

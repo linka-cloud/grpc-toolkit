@@ -28,6 +28,9 @@ import (
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	greflect "google.golang.org/grpc/reflection"
+	v1reflectiongrpc "google.golang.org/grpc/reflection/grpc_reflection_v1"
+	v1alphareflectiongrpc "google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
+	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"go.linka.cloud/grpc-toolkit/creds/peercreds"
 	"go.linka.cloud/grpc-toolkit/interceptors/chain"
@@ -144,7 +147,15 @@ func newService(opts ...Option) (*service, error) {
 	}
 	s.server = grpc.NewServer(append(gopts, s.opts.serverOpts...)...)
 	if s.opts.reflection {
-		greflect.Register(s.server)
+		if s.opts.descriptorResolver == nil {
+			s.opts.descriptorResolver = protoregistry.GlobalFiles
+		}
+		if s.opts.extensionResolver == nil {
+			s.opts.extensionResolver = protoregistry.GlobalTypes
+		}
+		opts := greflect.ServerOptions{Services: s.server, DescriptorResolver: s.opts.descriptorResolver, ExtensionResolver: s.opts.extensionResolver}
+		v1alphareflectiongrpc.RegisterServerReflectionServer(s.server, greflect.NewServer(opts))
+		v1reflectiongrpc.RegisterServerReflectionServer(s.server, greflect.NewServerV1(opts))
 	}
 	if s.opts.health {
 		s.healthServer = health.NewServer()
