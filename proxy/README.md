@@ -66,17 +66,19 @@ pb_test.RegisterTestServiceServer(server, &testImpl{})
 
 ### In-process backends
 
-Register the generated service on an `inprocgrpc.Channel`. Then pass the
-marked channel to the proxy.
+Register the generated service on an `inprocgrpc.Channel` and pass the channel
+directly to the proxy.
 
 ```go
 backend := &inprocgrpc.Channel{}
 pb_test.RegisterTestServiceServer(backend, &testImpl{})
-svc, err := proxy.New(proxy.InProcessBackend(backend))
+svc, err := proxy.New(backend)
 ```
 
-Apply the adapter after wrapping the channel with any client interceptors. For
-custom routing, construct `proxy.TransparentInProcessHandler(director)` with a
+If you wrap the channel with client interceptors that always use the in-process
+transport, apply `proxy.InProcessBackend` to the outermost wrapper before passing
+it to the proxy. For custom routing, construct
+`proxy.TransparentInProcessHandler(director)` with a
 director that returns in-process channels. To serve both backend kinds, route
 between that handler and `proxy.TransparentHandler(networkDirector)` in your
 unknown service handler.

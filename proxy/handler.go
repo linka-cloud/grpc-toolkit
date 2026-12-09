@@ -144,15 +144,24 @@ func prepareInProcessMethod(method string) (inProcessMethod, error) {
 		ServerStreams: descriptor.IsStreamingServer(),
 	}
 	return func(ctx context.Context, backend grpc.ClientConnInterface, stream grpc.ServerStream) error {
-		return forwardStream(ctx, backend, stream, method, desc, types, true)
+		return forwardStream(ctx, backend, stream, method, desc, types, transparentInProcessForwarding)
 	}, nil
 }
 
 type handler struct {
-	director     StreamDirector
-	requestType  protoreflect.MessageType
-	responseType protoreflect.MessageType
+	director       StreamDirector
+	requestType    protoreflect.MessageType
+	responseType   protoreflect.MessageType
+	hasMethodTypes bool
 }
+
+type streamForwarding int
+
+const (
+	receiveFirstForwarding streamForwarding = iota
+	registeredInProcessForwarding
+	transparentInProcessForwarding
+)
 
 func newHandler(director StreamDirector) *handler {
 	empty := (&emptypb.Empty{}).ProtoReflect().Type()
@@ -186,7 +195,12 @@ func (s *handler) forMethod(service, method string) *handler {
 	if err != nil {
 		return s
 	}
-	return &handler{director: s.director, requestType: types.request, responseType: types.response}
+	return &handler{
+		director:       s.director,
+		requestType:    types.request,
+		responseType:   types.response,
+		hasMethodTypes: true,
+	}
 }
 
 func (s *handler) methodHandler(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
@@ -241,12 +255,16 @@ func (s *handler) streamHandler(srv any, serverStream grpc.ServerStream) error {
 		return err
 	}
 
+	forwarding := receiveFirstForwarding
+	if s.hasMethodTypes && isInProcessBackend(backendConn) {
+		forwarding = registeredInProcessForwarding
+	}
 	return forwardStream(outgoingCtx, backendConn, serverStream, fullMethodName, clientStreamDescForProxying,
-		methodTypes{request: s.requestType, response: s.responseType}, false)
+		methodTypes{request: s.requestType, response: s.responseType}, forwarding)
 }
 
 func forwardStream(outgoingCtx context.Context, backendConn grpc.ClientConnInterface, serverStream grpc.ServerStream,
-	fullMethodName string, desc *grpc.StreamDesc, types methodTypes, typedForwarding bool,
+	fullMethodName string, desc *grpc.StreamDesc, types methodTypes, forwarding streamForwarding,
 ) error {
 	clientCtx, clientCancel := context.WithCancel(outgoingCtx)
 	defer clientCancel()
@@ -258,8 +276,9 @@ func forwardStream(outgoingCtx context.Context, backendConn grpc.ClientConnInter
 	// Explicitly *do not close* s2cErrChan and c2sErrChan, otherwise the select below will not terminate.
 	// Channels do not have to be closed, it is just a control flow mechanism, see
 	// https://groups.google.com/forum/#!msg/golang-nuts/pZwdYRGxCIk/qpbHxRRPJdUJ
-	s2cErrChan := forwardServerToClient(serverStream, clientStream, types.request, typedForwarding)
-	c2sErrChan := forwardClientToServer(clientStream, serverStream, types.response, typedForwarding)
+	inProcess := forwarding != receiveFirstForwarding
+	s2cErrChan := forwardServerToClient(serverStream, clientStream, types.request, inProcess)
+	c2sErrChan := forwardClientToServer(clientStream, serverStream, types.response, forwarding)
 	// We don't know which side is going to stop sending first, so we need a select between the two.
 	for range 2 {
 		select {
@@ -272,7 +291,7 @@ func forwardStream(outgoingCtx context.Context, backendConn grpc.ClientConnInter
 				// however, we may have gotten a receive error (stream disconnected, a read error etc) in which case we need
 				// to cancel the clientStream to the backend, let all of its goroutines be freed up by the CancelFunc and
 				// exit with an error to the stack
-				if typedForwarding && clientCtx.Err() != nil {
+				if inProcess && clientCtx.Err() != nil {
 					return status.FromContextError(clientCtx.Err()).Err()
 				}
 				clientCancel()
@@ -293,13 +312,27 @@ func forwardStream(outgoingCtx context.Context, backendConn grpc.ClientConnInter
 	return status.Errorf(codes.Internal, "gRPC proxying should never reach this stage.")
 }
 
-func forwardClientToServer(src grpc.ClientStream, dst grpc.ServerStream, messageType protoreflect.MessageType, typedForwarding bool) chan error {
+func forwardClientToServer(src grpc.ClientStream, dst grpc.ServerStream, messageType protoreflect.MessageType, forwarding streamForwarding) chan error {
 	ret := make(chan error, 1)
 	go func() {
-		if typedForwarding {
-			if err := forwardHeaders(src, dst, true); err != nil {
-				ret <- err
+		var header metadata.MD
+		var headerErr error
+		inProcess := forwarding != receiveFirstForwarding
+		if inProcess {
+			// In-process streams without headers peek at the next response in Header.
+			// Read headers before RecvMsg so the first response can be forwarded immediately.
+			header, headerErr = src.Header()
+		}
+		if forwarding == transparentInProcessForwarding {
+			if headerErr != nil {
+				ret <- headerErr
 				return
+			}
+			if len(header) > 0 {
+				if err := dst.SendHeader(header); err != nil {
+					ret <- err
+					return
+				}
 			}
 		}
 		msg := messageType.New().Interface()
@@ -308,8 +341,16 @@ func forwardClientToServer(src grpc.ClientStream, dst grpc.ServerStream, message
 				ret <- err // this can be io.EOF which is happy case
 				break
 			}
-			if first && !typedForwarding {
-				if err := forwardHeaders(src, dst, false); err != nil {
+			if first && forwarding != transparentInProcessForwarding {
+				// Wait for a response before committing the downstream attempt.
+				if !inProcess {
+					header, headerErr = src.Header()
+				}
+				if headerErr != nil {
+					ret <- headerErr
+					break
+				}
+				if err := dst.SendHeader(header); err != nil {
 					ret <- err
 					break
 				}
@@ -318,7 +359,7 @@ func forwardClientToServer(src grpc.ClientStream, dst grpc.ServerStream, message
 				ret <- err
 				break
 			}
-			if typedForwarding {
+			if inProcess {
 				// The transport or interceptors may retain the sent message.
 				msg = messageType.New().Interface()
 			}
@@ -327,18 +368,7 @@ func forwardClientToServer(src grpc.ClientStream, dst grpc.ServerStream, message
 	return ret
 }
 
-func forwardHeaders(src grpc.ClientStream, dst grpc.ServerStream, skipEmpty bool) error {
-	md, err := src.Header()
-	if err != nil {
-		return err
-	}
-	if skipEmpty && len(md) == 0 {
-		return nil
-	}
-	return dst.SendHeader(md)
-}
-
-func forwardServerToClient(src grpc.ServerStream, dst grpc.ClientStream, messageType protoreflect.MessageType, typedForwarding bool) chan error {
+func forwardServerToClient(src grpc.ServerStream, dst grpc.ClientStream, messageType protoreflect.MessageType, inProcess bool) chan error {
 	ret := make(chan error, 1)
 	go func() {
 		msg := messageType.New().Interface()
@@ -351,7 +381,7 @@ func forwardServerToClient(src grpc.ServerStream, dst grpc.ClientStream, message
 				ret <- err
 				break
 			}
-			if typedForwarding {
+			if inProcess {
 				msg = messageType.New().Interface()
 			}
 		}

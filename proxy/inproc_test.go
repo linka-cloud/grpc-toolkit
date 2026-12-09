@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"go.linka.cloud/grpc-toolkit/proxy"
 	pb "go.linka.cloud/grpc-toolkit/proxy/testservice"
@@ -209,6 +211,188 @@ func TestNewProxyWithInProcessBackend(t *testing.T) {
 	}
 }
 
+func TestInProcessBackendForwardsFirstServerStreamResponse(t *testing.T) {
+	for _, name := range []string{
+		"new direct", "new direct with wire cloning", "new marked",
+		"transparent", "registered", "registered with marked interceptor", "registered with marked wrapper",
+	} {
+		t.Run(name, func(t *testing.T) {
+			next := make(chan struct{})
+			backend := &inprocgrpc.Channel{}
+			if name == "new direct with wire cloning" {
+				backend = backend.WithCloner(inprocgrpc.CopyFunc(func(out, in any) error {
+					wire, err := proto.Marshal(in.(proto.Message))
+					if err != nil {
+						return err
+					}
+					return proto.Unmarshal(wire, out.(proto.Message))
+				}))
+			}
+			pb.RegisterTestServiceServer(backend, &headerlessStreamService{next: next})
+			var connToBackend grpc.ClientConnInterface = backend
+			switch name {
+			case "registered with marked interceptor":
+				connToBackend = proxy.InProcessBackend(grpchan.InterceptClientConn(backend, nil,
+					func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+						return streamer(ctx, desc, cc, method, opts...)
+					}))
+			case "new marked", "registered with marked wrapper":
+				connToBackend = proxy.InProcessBackend(struct{ grpc.ClientConnInterface }{backend})
+			}
+			director := proxy.DefaultDirector(connToBackend)
+			var conn *grpc.ClientConn
+			switch name {
+			case "new direct", "new direct with wire cloning", "new marked":
+				frontend, err := proxy.New(connToBackend)
+				require.NoError(t, err)
+				conn = proxyTestConn(t, frontend.Serve, func() { _ = frontend.Stop() })
+			case "transparent":
+				frontend := grpc.NewServer(grpc.UnknownServiceHandler(proxy.TransparentInProcessHandler(director)))
+				conn = proxyTestConn(t, frontend.Serve, frontend.Stop)
+			default:
+				frontend := grpc.NewServer()
+				proxy.RegisterServiceDescs(frontend, director, pb.TestService_ServiceDesc)
+				conn = proxyTestConn(t, frontend.Serve, frontend.Stop)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			stream, err := pb.NewTestServiceClient(conn).PingList(ctx, &pb.PingRequest{})
+			require.NoError(t, err)
+			first, err := stream.Recv()
+			require.NoError(t, err)
+			require.Equal(t, "first", first.GetValue())
+
+			close(next)
+			second, err := stream.Recv()
+			require.NoError(t, err)
+			require.Equal(t, "second", second.GetValue())
+			_, err = stream.Recv()
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
+}
+
+func TestRegisteredStreamRetriesBeforeFirstResponse(t *testing.T) {
+	var attempts atomic.Int32
+	backend := grpc.NewServer(grpc.StreamInterceptor(func(_ any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
+		var req pb.PingRequest
+		if err := stream.RecvMsg(&req); err != nil {
+			return err
+		}
+		if attempts.Add(1) == 1 {
+			if err := stream.SendHeader(metadata.Pairs("backend-attempt", "first")); err != nil {
+				return err
+			}
+			return status.Error(codes.Unavailable, "retry the stream")
+		}
+		if err := stream.SendHeader(metadata.Pairs("backend-attempt", "second")); err != nil {
+			return err
+		}
+		return stream.SendMsg(&pb.PingResponse{Value: req.GetValue()})
+	}))
+	pb.RegisterTestServiceServer(backend, &assertingService{t: t})
+	frontend := grpc.NewServer()
+	proxy.RegisterServiceDescs(frontend, proxy.DefaultDirector(proxyTestConn(t, backend.Serve, backend.Stop)), pb.TestService_ServiceDesc)
+
+	const retryConfig = `{
+		"methodConfig": [{
+			"name": [{"service": "mwitkow.testproto.TestService", "method": "PingList"}],
+			"retryPolicy": {
+				"maxAttempts": 2,
+				"initialBackoff": "0.01s",
+				"maxBackoff": "0.01s",
+				"backoffMultiplier": 1,
+				"retryableStatusCodes": ["UNAVAILABLE"]
+			}
+		}]
+	}`
+	conn := proxyTestConn(t, frontend.Serve, frontend.Stop, grpc.WithDefaultServiceConfig(retryConfig))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, err := pb.NewTestServiceClient(conn).PingList(ctx, &pb.PingRequest{Value: "retried"})
+	require.NoError(t, err)
+	resp, err := stream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, "retried", resp.GetValue())
+	header, err := stream.Header()
+	require.NoError(t, err)
+	require.Equal(t, []string{"second"}, header.Get("backend-attempt"))
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	require.EqualValues(t, 2, attempts.Load())
+}
+
+func TestRegisteredStreamPreservesBackendRetryDeadline(t *testing.T) {
+	var attempts atomic.Int32
+	backend := grpc.NewServer(grpc.StreamInterceptor(func(_ any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
+		if err := stream.RecvMsg(&pb.PingRequest{}); err != nil {
+			return err
+		}
+		attempts.Add(1)
+		stream.SetTrailer(metadata.Pairs("grpc-retry-pushback-ms", "10000"))
+		return status.Error(codes.Unavailable, "retry the stream")
+	}))
+	pb.RegisterTestServiceServer(backend, &assertingService{t: t})
+	const retryConfig = `{
+		"methodConfig": [{
+			"name": [{"service": "mwitkow.testproto.TestService", "method": "PingList"}],
+			"timeout": "0.5s",
+			"retryPolicy": {
+				"maxAttempts": 2,
+				"initialBackoff": "0.01s",
+				"maxBackoff": "0.01s",
+				"backoffMultiplier": 1,
+				"retryableStatusCodes": ["UNAVAILABLE"]
+			}
+		}]
+	}`
+	upstream := proxyTestConn(t, backend.Serve, backend.Stop, grpc.WithDefaultServiceConfig(retryConfig))
+	routed := grpchan.InterceptClientConn(&inprocgrpc.Channel{}, nil,
+		func(ctx context.Context, desc *grpc.StreamDesc, _ *grpc.ClientConn, method string, _ grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			return upstream.NewStream(ctx, desc, method, opts...)
+		})
+	for _, test := range []struct {
+		name string
+		conn grpc.ClientConnInterface
+	}{
+		{name: "direct network", conn: upstream},
+		{name: "interceptor routes to network", conn: routed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			previousAttempts := attempts.Load()
+			frontend := grpc.NewServer()
+			proxy.RegisterServiceDescs(frontend, proxy.DefaultDirector(test.conn), pb.TestService_ServiceDesc)
+			conn := proxyTestConn(t, frontend.Serve, frontend.Stop)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			stream, err := pb.NewTestServiceClient(conn).PingList(ctx, &pb.PingRequest{})
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			require.Equal(t, codes.DeadlineExceeded, status.Code(err), "%v", err)
+			require.Equal(t, previousAttempts+1, attempts.Load())
+		})
+	}
+}
+
+type headerlessStreamService struct {
+	pb.UnimplementedTestServiceServer
+	next <-chan struct{}
+}
+
+func (s *headerlessStreamService) PingList(_ *pb.PingRequest, stream pb.TestService_PingListServer) error {
+	if err := stream.Send(&pb.PingResponse{Value: "first"}); err != nil {
+		return err
+	}
+	select {
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	case <-s.next:
+		return stream.Send(&pb.PingResponse{Value: "second"})
+	}
+}
+
 type streamingInputService struct {
 	interop.UnimplementedTestServiceServer
 }
@@ -227,17 +411,18 @@ func (*streamingInputService) StreamingInputCall(stream grpc.ClientStreamingServ
 	}
 }
 
-func proxyTestConn(t *testing.T, serve func(net.Listener) error, stop func()) *grpc.ClientConn {
+func proxyTestConn(t *testing.T, serve func(net.Listener) error, stop func(), opts ...grpc.DialOption) *grpc.ClientConn {
 	t.Helper()
 	listener := bufconn.Listen(1 << 20)
 	go func() { _ = serve(listener) }()
 	t.Cleanup(stop)
-	conn, err := grpc.NewClient("passthrough:///proxy-test",
+	opts = append([]grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return listener.DialContext(ctx)
 		}),
-	)
+	}, opts...)
+	conn, err := grpc.NewClient("passthrough:///proxy-test", opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	return conn

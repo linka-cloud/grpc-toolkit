@@ -6,21 +6,33 @@ package proxy
 import (
 	"context"
 
+	"github.com/fullstorydev/grpchan/inprocgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
 	"go.linka.cloud/grpc-toolkit/service"
 )
 
-// InProcessBackend selects typed forwarding when passed to New or WithDefault.
-// Wrap the connection after adding any client interceptors. For custom routing,
-// use TransparentInProcessHandler with a director.
+// InProcessBackend marks a connection as in-process for New, WithDefault, or
+// a director passed to RegisterServiceDescs. Apply it after adding client
+// interceptors, and only if all streams use the in-process transport.
+// For transparent custom routing, use
+// TransparentInProcessHandler with a director.
 func InProcessBackend(cc grpc.ClientConnInterface) grpc.ClientConnInterface {
 	return inProcessBackend{cc}
 }
 
 type inProcessBackend struct {
 	grpc.ClientConnInterface
+}
+
+func isInProcessBackend(conn grpc.ClientConnInterface) bool {
+	switch conn.(type) {
+	case inProcessBackend, *inprocgrpc.Channel:
+		return true
+	default:
+		return false
+	}
 }
 
 // New sets up a simple proxy that forwards all requests to dst.
@@ -30,12 +42,13 @@ func New(dst grpc.ClientConnInterface, opts ...service.Option) (service.Service,
 	return service.New(opts...)
 }
 
-// WithDefault returns a grpc.UnknownServiceHandler with a DefaultDirector.
+// WithDefault configures a catch-all handler with a DefaultDirector.
+// Direct in-process channels and connections marked with InProcessBackend use
+// the typed in-process handler.
 func WithDefault(cc grpc.ClientConnInterface) service.Option {
 	handler := TransparentHandler
-	if backend, ok := cc.(inProcessBackend); ok {
+	if isInProcessBackend(cc) {
 		handler = TransparentInProcessHandler
-		cc = backend.ClientConnInterface
 	}
 	return service.WithGRPCServerOpts(grpc.UnknownServiceHandler(handler(DefaultDirector(cc))))
 }
