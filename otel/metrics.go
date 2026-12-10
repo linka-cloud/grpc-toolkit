@@ -59,6 +59,10 @@ func otlpmetricClient(ctx context.Context, conf *config, dsn *DSN) (sdkmetric.Ex
 		otlpmetrichttp.WithTemporalitySelector(preferDeltaTemporalitySelector),
 	}
 
+	if dsn.Path != "" && dsn.Path != "/" {
+		options = append(options, otlpmetrichttp.WithURLPath(dsn.otlpHTTPPath("metrics")))
+	}
+
 	if conf.tlsConf != nil {
 		options = append(options, otlpmetrichttp.WithTLSClientConfig(conf.tlsConf))
 	} else if dsn.Scheme == "http" {

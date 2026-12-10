@@ -87,6 +87,10 @@ func otlpTraceClient(conf *config, dsn *DSN) otlptrace.Client {
 		otlptracehttp.WithCompression(otlptracehttp.GzipCompression),
 	}
 
+	if dsn.Path != "" && dsn.Path != "/" {
+		options = append(options, otlptracehttp.WithURLPath(dsn.otlpHTTPPath("traces")))
+	}
+
 	if conf.tlsConf != nil {
 		options = append(options, otlptracehttp.WithTLSClientConfig(conf.tlsConf))
 	} else if dsn.Scheme == "http" {

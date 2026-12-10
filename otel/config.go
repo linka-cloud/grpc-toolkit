@@ -105,6 +105,7 @@ func (fn option) apply(conf *config) {
 
 // WithDSN configures a data source name that is used to connect to an open-telemetry collector, for example,
 // `https://<token>@otel-collector.example.org/<project_id>`.
+// The DSN path prefixes the OTLP/HTTP signal paths.
 //
 // The default is to use OTEL_DSN environment variable.
 func WithDSN(dsn ...string) Option {

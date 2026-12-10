@@ -5,14 +5,17 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path"
 )
 
 type DSN struct {
 	original string
+	rawPath  string
 
 	Scheme   string
 	Host     string
 	HTTPPort string
+	Path     string
 	User     string
 	Password string
 	Token    string
@@ -23,11 +26,16 @@ func (dsn *DSN) String() string {
 }
 
 func (dsn *DSN) SiteURL() string {
-	return dsn.Scheme + "://" + joinHostPort(dsn.Host, dsn.HTTPPort)
+	u := url.URL{Path: dsn.Path, RawPath: dsn.rawPath}
+	return dsn.Scheme + "://" + dsn.OTLPHttpEndpoint() + u.EscapedPath()
 }
 
 func (dsn *DSN) OTLPHttpEndpoint() string {
 	return joinHostPort(dsn.Host, dsn.HTTPPort)
+}
+
+func (dsn *DSN) otlpHTTPPath(signal string) string {
+	return path.Join(dsn.Path, "/v1", signal)
 }
 
 func (dsn *DSN) Headers() map[string]string {
@@ -68,8 +76,10 @@ func ParseDSN(dsnStr string) (*DSN, error) {
 
 	dsn := DSN{
 		original: dsnStr,
+		rawPath:  u.RawPath,
 		Scheme:   u.Scheme,
 		Host:     u.Host,
+		Path:     u.Path,
 	}
 	if p, ok := u.User.Password(); ok {
 		dsn.User = u.User.Username()

@@ -57,6 +57,10 @@ func newOtlpLogExporter(
 		otlploghttp.WithCompression(otlploghttp.GzipCompression),
 	}
 
+	if dsn.Path != "" && dsn.Path != "/" {
+		options = append(options, otlploghttp.WithURLPath(dsn.otlpHTTPPath("logs")))
+	}
+
 	if conf.tlsConf != nil {
 		options = append(options, otlploghttp.WithTLSClientConfig(conf.tlsConf))
 	} else if dsn.Scheme == "http" {

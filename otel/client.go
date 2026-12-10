@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -88,7 +89,7 @@ func (c *client) ForceFlush(ctx context.Context) (lastErr error) {
 func (c *client) TraceURL(span trace.Span) string {
 	sctx := span.SpanContext()
 	return fmt.Sprintf("%s/traces/%s?span_id=%s",
-		c.dsn.SiteURL(), sctx.TraceID(), sctx.SpanID().String())
+		strings.TrimSuffix(c.dsn.SiteURL(), "/"), sctx.TraceID(), sctx.SpanID().String())
 }
 
 // ReportError reports an error as a span event creating a dummy span if necessary.
